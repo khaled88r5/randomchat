@@ -46,9 +46,14 @@ service cloud.firestore {
           && request.auth.uid == request.resource.data.senderId
           && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
 
-        // Participants can update messages (for 'seen' receipts and emoji reactions).
+        // Participants can ONLY update 'seen' receipts and 'reactions'.
+        // Message text, senderId, and timestamps are strictly IMMUTABLE.
         allow update: if request.auth != null
-          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen', 'reactions'])
+          && request.resource.data.senderId == resource.data.senderId
+          && request.resource.data.text == resource.data.text
+          && request.resource.data.createdAt == resource.data.createdAt;
 
         // Participants can delete messages (e.g. deleting photos or messages).
         allow delete: if request.auth != null
