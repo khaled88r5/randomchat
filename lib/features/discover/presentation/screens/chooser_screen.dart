@@ -225,8 +225,6 @@ class _ChooserScreenState extends ConsumerState<ChooserScreen>
             source: 'random',
           );
 
-      await ref.read(userRepoProvider).consumeChatQuota(myUid);
-
       _seenUids.add(otherUid);
 
       final preloaded = ref.read(preloadProvider);

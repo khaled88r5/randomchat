@@ -34,16 +34,19 @@ class UserRepo {
     return remaining > 0 ? remaining : 0;
   }
 
-  /// Quota consumption is managed via trusted server logic / Cloud Functions.
-  /// Direct client writes to quotaUsed are restricted by security rules.
+  /// Quota consumption is managed via trusted server logic in the createChat Cloud Function.
+  /// Client-side calls are no longer needed because createChat atomically consumes quota.
   Future<void> consumeChatQuota(String uid) async {
-    // Protected server-side quota reconciliation path.
+    // Quota consumption is owned and executed atomically by the trusted createChat Cloud Function.
   }
 
-  /// Ad bonus rewards must be verified via AdMob Server-Side Verification (SSV).
-  /// Direct client writes are blocked by security rules pending server verification.
+  /// Ad bonus rewards require AdMob Server-Side Verification (SSV).
+  /// Direct client reward minting is disabled; rewards remain explicitly unavailable
+  /// until an authoritative server-side callback/webhook verification mechanism exists.
   Future<void> addBonusChats(String uid, [int amount = 3]) async {
-    // Protected server-side reward reconciliation path.
+    throw UnsupportedError(
+      'Ad bonus rewards require server-side verification (SSV) and are currently unavailable.',
+    );
   }
 
   /// Updates interest tags for a user.
@@ -78,8 +81,11 @@ class UserRepo {
   }
 
   /// Lucky wheel spin rewards must be verified server-side.
+  /// Direct client reward minting is disabled pending trusted server-side verification.
   Future<void> recordLuckySpin(String uid, int rewardChats) async {
-    // Protected server-side reward reconciliation path.
+    throw UnsupportedError(
+      'Lucky spin rewards require server-side verification and are currently unavailable.',
+    );
   }
 
   /// Generates a long, random, unguessable unique ID for sharing.

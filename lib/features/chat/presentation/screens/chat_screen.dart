@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart' show DateFormat;
 import 'package:shimmer/shimmer.dart';
@@ -757,7 +758,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         messageId: messageId,
         newText: newText,
         createdAt: createdAt,
-      );
+      ).timeout(const Duration(seconds: 15));
 
       // Server accepted edit -> clear draft and exit edit mode
       if (mounted) {
@@ -772,6 +773,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           const SnackBar(
             content: Text('Message edited successfully.'),
             duration: Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } on FirebaseFunctionsException catch (e) {
+      if (mounted) {
+        setState(() => _isSavingEdit = false);
+        final String message = (e.code == 'deadline-exceeded' || e.code == 'permission-denied')
+            ? 'Editing rejected: 1-hour window expired or permission denied. Your draft is preserved.'
+            : (e.message ?? 'Failed to edit message. Your draft is preserved.');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(message),
+            backgroundColor: AppPalette.of(context).error,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } on TimeoutException {
+      if (mounted) {
+        setState(() => _isSavingEdit = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Saving request timed out. Check your internet connection. Your draft is preserved.',
+            ),
+            backgroundColor: AppPalette.of(context).error,
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -1089,6 +1117,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
       final reply = _replyTarget;
       final ChatRepo chatRepo = ref.read(chatRepoProvider);
+      final String messageId = chatRepo.db
+          .collection('chats')
+          .doc(widget.chatId)
+          .collection('messages')
+          .doc()
+          .id;
 
       await chatRepo.sendMessage(
         chatId: widget.chatId,
@@ -1096,6 +1130,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         text: text,
         mediaUrl: base64Image,
         participants: participants,
+        messageId: messageId,
         replyTo: reply,
       );
       if (mounted) {
@@ -1761,6 +1796,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                   ),
                                 ],
                               ),
+                            ),
+                            IconButton(
+                              tooltip: 'Copy draft',
+                              icon: Icon(
+                                Icons.copy_rounded,
+                                size: 16,
+                                color: AppPalette.of(context).primary,
+                              ),
+                              onPressed: () {
+                                Clipboard.setData(ClipboardData(text: _input.text));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Draft copied to clipboard.'),
+                                    duration: Duration(seconds: 2),
+                                    behavior: SnackBarBehavior.floating,
+                                  ),
+                                );
+                              },
                             ),
                             if (!_isSavingEdit)
                               TextButton(

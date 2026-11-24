@@ -1,4 +1,7 @@
 {
+  "functions": {
+    "source": "functions"
+  },
   "firestore": {
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
@@ -6,6 +9,9 @@
   "emulators": {
     "firestore": {
       "port": 8088
+    },
+    "functions": {
+      "port": 5001
     },
     "ui": {
       "enabled": false

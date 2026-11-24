@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_auth/firebase_auth.dart' as fa;
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:randomchat/data/repositories/chat_repo.dart';
 import 'package:randomchat/data/repositories/user_repo.dart';
@@ -20,6 +21,10 @@ final Provider<FirebaseFirestore> firestoreProvider =
 
 final Provider<FirebaseStorage> storageProvider = Provider<FirebaseStorage>(
   (ref) => FirebaseStorage.instance,
+);
+
+final Provider<FirebaseFunctions> functionsProvider = Provider<FirebaseFunctions>(
+  (ref) => FirebaseFunctions.instance,
 );
 
 // ──────────────────────────────────────────────────────────

@@ -1,17 +1,21 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:randomchat/core/providers.dart';
 import 'package:randomchat/core/services/word_filter_service.dart';
 
 class ChatRepo {
   final FirebaseFirestore db;
+  final FirebaseFunctions functions;
 
-  ChatRepo({required this.db});
+  ChatRepo({
+    required this.db,
+    FirebaseFunctions? functions,
+  }) : functions = functions ?? FirebaseFunctions.instance;
 
-  /// Creates a new chat or returns the existing active random chat between two users.
-  /// ID chats always start a new independent conversation.
-  /// Random chats are unique per active pair.
+  /// Creates a new chat or returns an existing active random chat between two users.
+  /// Calls the trusted createChat Cloud Function which validates quota, blocking,
+  /// and deduplicates in one atomic transaction.
   Future<DocumentReference<Map<String, dynamic>>> createOrGetChat({
     required String uidA,
     required String uidB,
@@ -22,49 +26,19 @@ class ChatRepo {
     String? creatorId,
     String source = 'random', // 'random' | 'id'
   }) async {
-    // Only search for existing chat if it's a random chat
-    if (source == 'random') {
-      final QuerySnapshot<Map<String, dynamic>> existing = await db
-          .collection('chats')
-          .where('participants', arrayContains: uidA)
-          .get();
-
-      for (final QueryDocumentSnapshot<Map<String, dynamic>> doc
-          in existing.docs) {
-        final data = doc.data();
-        final List<dynamic>? participants =
-            data['participants'] as List<dynamic>?;
-        final String chatSource = (data['source'] as String?) ?? 'random';
-        final List<dynamic> deletedBy = data['deletedBy'] ?? [];
-
-        // If it's a random chat between these two users and NOT deleted by uidA
-        if (chatSource == 'random' &&
-            participants != null &&
-            participants.contains(uidB) &&
-            !deletedBy.contains(uidA)) {
-          return doc.reference;
-        }
-      }
+    final HttpsCallable callable = functions.httpsCallable('createChat');
+    final HttpsCallableResult result = await callable.call<Map<String, dynamic>>({
+      'targetUid': uidB,
+      'customName': nameA,
+      'source': source,
+    });
+    final Map<dynamic, dynamic> data =
+        result.data is Map ? result.data as Map : {};
+    final String chatId = (data['chatId'] as String?) ?? '';
+    if (chatId.isEmpty) {
+      throw StateError('Failed to create or retrieve chat');
     }
-
-    // Create a new independent chat (always for 'id', or when no active 'random' chat exists)
-    final DocumentReference<Map<String, dynamic>> ref = await db
-        .collection('chats')
-        .add(<String, dynamic>{
-          'participants': <String>[uidA, uidB],
-          'participantNames': <String, String>{uidA: nameA, uidB: nameB},
-          'participantPhotos': <String, String?>{uidA: photoA, uidB: photoB},
-          'creatorId': creatorId ?? uidA,
-          'source': source,
-          'lastMessage': null,
-          'lastTimestamp': FieldValue.serverTimestamp(),
-          'unreadBy': <String>[uidB],
-          'unreadCount_$uidA': 0,
-          'unreadCount_$uidB': 0,
-          'deletedBy': <String>[],
-          'blockedBy': <String>[],
-        });
-    return ref;
+    return db.collection('chats').doc(chatId);
   }
 
   /// Streams all chats that the user is part of.
@@ -102,6 +76,7 @@ class ChatRepo {
   }
 
   /// Sends a message and updates chat metadata atomically.
+  /// Sends a message and updates chat metadata atomically via the trusted sendMessage Cloud Function.
   Future<void> sendMessage({
     required String chatId,
     required String senderId,
@@ -114,68 +89,18 @@ class ChatRepo {
     Map<String, dynamic>? replyTo,
   }) async {
     final String sanitizedText = WordFilterService.sanitize(text);
+    final String finalMessageId = messageId ??
+        db.collection('chats').doc(chatId).collection('messages').doc().id;
 
-    final DocumentReference<Map<String, dynamic>> chatRef = db
-        .collection('chats')
-        .doc(chatId);
-    final DocumentReference<Map<String, dynamic>> msgRef = chatRef
-        .collection('messages')
-        .doc(messageId);
-
-    // Mark other participants as having unread messages
-    final List<String> unreadBy = participants
-        .where((uid) => uid != senderId)
-        .toList();
-
-    final String displayMessage = sanitizedText.trim().isNotEmpty
-        ? sanitizedText.trim()
-        : (audioUrl != null
-              ? '🎵 Voice note'
-              : (mediaUrl != null ? '📷 Photo' : ''));
-
-    final Map<String, dynamic> chatUpdates = <String, dynamic>{
-      'lastMessage': displayMessage,
-      'lastMessageId': msgRef.id,
-      'lastTimestamp': FieldValue.serverTimestamp(),
-      'unreadBy': unreadBy,
-      'deletedBy': FieldValue.arrayRemove([senderId]), // Only un-hide for sender
-      'isTyping_$senderId': false, // Reset typing status on send
-    };
-
-    for (final p in participants) {
-      if (p != senderId) {
-        chatUpdates['unreadCount_$p'] = FieldValue.increment(1);
-      }
-    }
-
-    final Map<String, dynamic> messageData = <String, dynamic>{
-        'senderId': senderId,
-        'text': sanitizedText,
-        'mediaUrl': mediaUrl,
-        'audioUrl': audioUrl,
-        'audioDuration': audioDuration,
-        'seen': false,
-        'createdAt': FieldValue.serverTimestamp(),
-        'reactions': <String, String>{},
-        'replyTo': replyTo,
-      };
-
-    if (messageId == null) {
-      final WriteBatch batch = db.batch()
-        ..set(msgRef, messageData)
-        ..update(chatRef, chatUpdates);
-      await batch.commit();
-      return;
-    }
-
-    await db.runTransaction<void>((transaction) async {
-      final DocumentSnapshot<Map<String, dynamic>> existingMessage =
-          await transaction.get(msgRef);
-      if (existingMessage.exists) return;
-
-      transaction
-        ..set(msgRef, messageData)
-        ..update(chatRef, chatUpdates);
+    final HttpsCallable callable = functions.httpsCallable('sendMessage');
+    await callable.call<Map<String, dynamic>>({
+      'chatId': chatId,
+      'messageId': finalMessageId,
+      'text': sanitizedText,
+      'mediaUrl': mediaUrl,
+      'audioUrl': audioUrl,
+      'audioDuration': audioDuration,
+      'replyTo': replyTo,
     });
   }
 
@@ -223,7 +148,8 @@ class ChatRepo {
   }
 
   /// Edits the text of an existing outgoing text message within the 1-hour window.
-  /// Server rules strictly enforce the 1-hour window from createdAt using request.time.
+  /// Calls the trusted editMessageText Cloud Function which enforces authorship,
+  /// 1-hour boundary, and updates lastMessage preview atomically.
   Future<void> editMessageText({
     required String chatId,
     required String messageId,
@@ -244,34 +170,12 @@ class ChatRepo {
       throw StateError('Editing window has expired. Messages can only be edited within 1 hour.');
     }
 
-    final DocumentReference<Map<String, dynamic>> chatRef =
-        db.collection('chats').doc(chatId);
-    final DocumentReference<Map<String, dynamic>> msgRef =
-        chatRef.collection('messages').doc(messageId);
-
-    // Update message text, server timestamp for editedAt, and isEdited flag
-    await msgRef.update(<String, dynamic>{
-      'text': sanitized,
-      'editedAt': FieldValue.serverTimestamp(),
-      'isEdited': true,
+    final HttpsCallable callable = functions.httpsCallable('editMessageText');
+    await callable.call<Map<String, dynamic>>({
+      'chatId': chatId,
+      'messageId': messageId,
+      'newText': sanitized,
     });
-
-    // Keep chat lastMessage preview consistent if this was the latest message,
-    // using a transaction to avoid overwriting a newer message's preview.
-    try {
-      await db.runTransaction<void>((transaction) async {
-        final chatDoc = await transaction.get(chatRef);
-        if (!chatDoc.exists) return;
-        final data = chatDoc.data() ?? {};
-        if (data['lastMessageId'] == messageId) {
-          transaction.update(chatRef, <String, dynamic>{
-            'lastMessage': sanitized,
-          });
-        }
-      });
-    } catch (e) {
-      debugPrint('Could not update lastMessage preview on edit: $e');
-    }
   }
 
   /// Sets whether targetUid is allowed to send media/photos in this chat.
@@ -334,39 +238,17 @@ class ChatRepo {
   }
 
   /// Soft-deletes (tombstones) a specific message for both sides in the chat.
-  /// Hard deletes are forbidden to prevent restarting creation time / identity reuse.
+  /// Calls the trusted deleteMessage Cloud Function which enforces sender-only tombstoning,
+  /// updates lastMessage preview atomically, and denies restore/hard-deletes.
   Future<void> deleteMessage({
     required String chatId,
     required String messageId,
   }) async {
-    final DocumentReference<Map<String, dynamic>> chatRef = db
-        .collection('chats')
-        .doc(chatId);
-    final DocumentReference<Map<String, dynamic>> msgRef = chatRef
-        .collection('messages')
-        .doc(messageId);
-
-    await msgRef.update(<String, dynamic>{
-      'isDeleted': true,
-      'deletedAt': FieldValue.serverTimestamp(),
-      'text': '',
-      'mediaUrl': null,
-      'audioUrl': null,
+    final HttpsCallable callable = functions.httpsCallable('deleteMessage');
+    await callable.call<Map<String, dynamic>>({
+      'chatId': chatId,
+      'messageId': messageId,
     });
-
-    // Check and update lastMessage if this was the latest message
-    try {
-      await db.runTransaction<void>((transaction) async {
-        final chatDoc = await transaction.get(chatRef);
-        if (!chatDoc.exists) return;
-        final data = chatDoc.data() ?? {};
-        if (data['lastMessageId'] == messageId) {
-          transaction.update(chatRef, <String, dynamic>{
-            'lastMessage': 'Message deleted',
-          });
-        }
-      });
-    } catch (_) {}
   }
 
   /// Marks the chat as deleted for a user.
@@ -416,5 +298,6 @@ class ChatRepo {
 
 final Provider<ChatRepo> chatRepoProvider = Provider<ChatRepo>((ref) {
   final FirebaseFirestore db = ref.read(firestoreProvider);
-  return ChatRepo(db: db);
+  final FirebaseFunctions functions = ref.read(functionsProvider);
+  return ChatRepo(db: db, functions: functions);
 });

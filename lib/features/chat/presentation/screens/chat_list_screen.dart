@@ -277,9 +277,6 @@ class _ChatListScreenState extends ConsumerState<ChatListScreen> {
                       source: 'id',
                     );
 
-                // Consume 1 chat quota
-                await ref.read(userRepoProvider).consumeChatQuota(myUid);
-
                 if (dialogContext.mounted) {
                   Navigator.pop(dialogContext);
                   context.push('/chat/${chatRef.id}');
