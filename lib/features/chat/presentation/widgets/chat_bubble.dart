@@ -20,6 +20,8 @@ class ChatBubble extends ConsumerStatefulWidget {
   final VoidCallback? onDeleteMedia;
   final Map<String, dynamic>? reactions;
   final VoidCallback? onReact;
+  final VoidCallback? onLongPress;
+  final bool isEdited;
   final Map<String, dynamic>? replyTo;
 
   const ChatBubble({
@@ -35,6 +37,8 @@ class ChatBubble extends ConsumerStatefulWidget {
     this.onDeleteMedia,
     this.reactions,
     this.onReact,
+    this.onLongPress,
+    this.isEdited = false,
     this.replyTo,
   });
 
@@ -149,7 +153,7 @@ class _ChatBubbleState extends ConsumerState<ChatBubble> {
       alignment: widget.isMine ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
         onDoubleTap: widget.onReact,
-        onLongPress: widget.onReact,
+        onLongPress: widget.onLongPress ?? widget.onReact,
         child: Container(
           constraints: BoxConstraints(
             maxWidth: MediaQuery.of(context).size.width * 0.75,
@@ -392,6 +396,19 @@ class _ChatBubbleState extends ConsumerState<ChatBubble> {
                                 ],
                               ),
                             ),
+                          if (widget.isEdited) ...[
+                            const SizedBox(width: 4),
+                            Text(
+                              'edited',
+                              style: TextStyle(
+                                color: palette.subtitle.withValues(
+                                  alpha: 0.75,
+                                ),
+                                fontSize: 10,
+                                fontStyle: FontStyle.italic,
+                              ),
+                            ),
+                          ],
                           if (widget.isMine) ...[
                             const SizedBox(width: 4),
                             if (widget.isSeen)

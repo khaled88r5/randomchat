@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:randomchat/core/providers.dart';
@@ -218,6 +219,59 @@ class ChatRepo {
     }
 
     await msgRef.update({'reactions': reactions});
+  }
+
+  /// Edits the text of an existing outgoing text message within the 1-hour window.
+  /// Server rules strictly enforce the 1-hour window from createdAt using request.time.
+  Future<void> editMessageText({
+    required String chatId,
+    required String messageId,
+    required String newText,
+    required DateTime createdAt,
+  }) async {
+    final String sanitized = WordFilterService.sanitize(newText).trim();
+    if (sanitized.isEmpty) {
+      throw ArgumentError('Message text cannot be empty');
+    }
+    if (sanitized.length > 2000) {
+      throw ArgumentError('Message text exceeds maximum length of 2000 characters');
+    }
+
+    // Client-side quick check before issuing network request
+    final Duration age = DateTime.now().difference(createdAt);
+    if (age >= const Duration(hours: 1) || age.isNegative) {
+      throw StateError('Editing window has expired. Messages can only be edited within 1 hour.');
+    }
+
+    final DocumentReference<Map<String, dynamic>> chatRef =
+        db.collection('chats').doc(chatId);
+    final DocumentReference<Map<String, dynamic>> msgRef =
+        chatRef.collection('messages').doc(messageId);
+
+    // Update message text, server timestamp for editedAt, and isEdited flag
+    await msgRef.update(<String, dynamic>{
+      'text': sanitized,
+      'editedAt': FieldValue.serverTimestamp(),
+      'isEdited': true,
+    });
+
+    // Keep chat lastMessage preview consistent if this was the latest message,
+    // without altering ordering timestamps or unread counts.
+    try {
+      final latestMsgs = await chatRef
+          .collection('messages')
+          .orderBy('createdAt', descending: true)
+          .limit(1)
+          .get();
+
+      if (latestMsgs.docs.isNotEmpty && latestMsgs.docs.first.id == messageId) {
+        await chatRef.update(<String, dynamic>{
+          'lastMessage': sanitized,
+        });
+      }
+    } catch (e) {
+      debugPrint('Could not update lastMessage preview on edit: $e');
+    }
   }
 
   /// Sets whether targetUid is allowed to send media/photos in this chat.

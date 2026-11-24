@@ -2,70 +2,254 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isUser(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
     // ── Users ──
-    // Anyone authenticated can read user profiles.
-    // Only the document owner can write their own profile, with an exception
-    // for reporting (incrementing reportCount / flagging isReported).
     match /users/{uid} {
-      allow read: if request.auth != null;
-      allow create: if request.auth != null && request.auth.uid == uid;
-      allow update: if request.auth != null && (
-        request.auth.uid == uid ||
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reportCount']) ||
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isReported']) ||
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reportCount', 'isReported'])
-      );
+      // Authenticated users can read public profiles (needed for discovery, matching, and chat info).
+      allow read: if isAuthenticated();
+
+      // Only the user themselves can create their profile doc, and they must start with clean defaults.
+      // Quota and moderation fields cannot be created with inflated/forged values.
+      allow create: if isUser(uid)
+        && request.resource.data.uid == uid
+        && (!('isReported' in request.resource.data) || request.resource.data.isReported == false)
+        && (!('reportCount' in request.resource.data) || request.resource.data.reportCount == 0)
+        && (!('quotaBonus' in request.resource.data) || request.resource.data.quotaBonus == 0)
+        && (!('quotaUsed' in request.resource.data) || request.resource.data.quotaUsed == 0)
+        && (!('streakDays' in request.resource.data) || request.resource.data.streakDays == 0);
+
+      // Only the document owner can update their own profile.
+      // Moderation flags (isReported, reportCount) can NEVER be modified by any client write.
+      // Quota, streak, and bonus fields cannot be arbitrarily manipulated.
+      allow update: if isUser(uid)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isReported', 'reportCount'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['quotaBonus'])
+            || request.resource.data.quotaBonus <= (('quotaBonus' in resource.data ? resource.data.quotaBonus : 0) + 5))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['quotaUsed'])
+            || request.resource.data.quotaUsed == (('quotaUsed' in resource.data ? resource.data.quotaUsed : 0) + 1)
+            || request.resource.data.quotaUsed == 1)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['streakDays'])
+            || request.resource.data.streakDays <= (('streakDays' in resource.data ? resource.data.streakDays : 0) + 1));
+
       allow delete: if false;
     }
 
     // ── Chats ──
     match /chats/{chatId} {
+      function isParticipant() {
+        return isAuthenticated() && request.auth.uid in resource.data.participants;
+      }
+
       // Participants can read their own chats.
-      allow read: if request.auth != null
-        && request.auth.uid in resource.data.participants;
+      allow read: if isParticipant();
 
-      // Any authenticated user can create a new chat (they must be a participant).
-      allow create: if request.auth != null
-        && request.auth.uid in request.resource.data.participants;
+      // Creating a new 1-on-1 chat:
+      // Validates exactly 2 distinct participants, authenticated caller must be one of them,
+      // creatorId must match caller, source must be valid, initial state clean.
+      allow create: if isAuthenticated()
+        && request.resource.data.participants is list
+        && request.resource.data.participants.size() == 2
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.participants[0] != request.resource.data.participants[1]
+        && request.resource.data.creatorId == request.auth.uid
+        && request.resource.data.source in ['random', 'id']
+        && request.resource.data.deletedBy == []
+        && request.resource.data.blockedBy == [];
 
-      // Only participants can update the chat doc.
-      allow update: if request.auth != null
-        && request.auth.uid in resource.data.participants;
+      // Updating an existing chat:
+      // Existing participants only. Membership & identity fields (participants, creatorId, source)
+      // are STRICTLY IMMUTABLE.
+      allow update: if isParticipant()
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.creatorId == resource.data.creatorId
+        && request.resource.data.source == resource.data.source
+        && (
+          // 1. Message sending metadata update (lastMessage, lastTimestamp, unreadBy, unreadCount, deletedBy, typing reset)
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'lastMessage',
+              'lastTimestamp',
+              'unreadBy',
+              'deletedBy',
+              'isTyping_' + request.auth.uid,
+              'unreadCount_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
+            ])
+            && request.resource.data.diff(resource.data).affectedKeys().hasAll(['lastMessage', 'lastTimestamp'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deletedBy']) || request.resource.data.deletedBy == [])
+          )
+          // 2. Caller's typing status update
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'isTyping_' + request.auth.uid,
+            'typingAt_' + request.auth.uid
+          ])
+          // 3. Mark as read: caller resets own unread count and removes self from unreadBy
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'unreadBy',
+              'unreadCount_' + request.auth.uid
+            ])
+            && request.resource.data['unreadCount_' + request.auth.uid] == 0
+          )
+          // 4. Hiding chat: caller adds/removes self from deletedBy
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletedBy'])
+            && request.resource.data.deletedBy is list
+            && request.resource.data.deletedBy.toSet().difference(resource.data.deletedBy.toSet()).hasOnly([request.auth.uid])
+            && resource.data.deletedBy.toSet().difference(request.resource.data.deletedBy.toSet()).hasOnly([request.auth.uid])
+          )
+          // 5. Blocking chat: caller adds/removes self from blockedBy
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['blockedBy'])
+            && request.resource.data.blockedBy is list
+            && request.resource.data.blockedBy.toSet().difference(resource.data.blockedBy.toSet()).hasOnly([request.auth.uid])
+            && resource.data.blockedBy.toSet().difference(request.resource.data.blockedBy.toSet()).hasOnly([request.auth.uid])
+          )
+          // 6. Consent direction: Caller can ONLY grant/revoke permission for the OTHER participant, NEVER for themselves!
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'allowMedia_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
+          ])
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'allowVoice_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
+          ])
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'allowMedia_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0]),
+            'allowVoice_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
+          ])
+          // 7. Message timer / disappearing messages setting
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['disappearingSeconds'])
+            && request.resource.data.disappearingSeconds in [0, 3600, 86400]
+          )
+          // 8. Profile sync into chat metadata: only own entry in participantNames or participantPhotos
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantNames'])
+            && request.resource.data.participantNames.diff(resource.data.participantNames).affectedKeys().hasOnly([request.auth.uid])
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantPhotos'])
+            && request.resource.data.participantPhotos.diff(resource.data.participantPhotos).affectedKeys().hasOnly([request.auth.uid])
+          )
+          // 9. Last message preview update on message edit or message deletion
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage'])
+            && (request.resource.data.lastMessage == null || (request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 2000))
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'lastTimestamp'])
+            && (request.resource.data.lastMessage == null || (request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 2000))
+          )
+        );
 
-      // Participants can delete the chat doc (when both sides delete).
-      allow delete: if request.auth != null
-        && request.auth.uid in resource.data.participants;
+      // Deleting a chat doc is only permitted when both participants have marked it deleted
+      allow delete: if isParticipant()
+        && resource.data.participants.toSet().difference(resource.data.deletedBy.toSet()).size() == 0;
 
-      // ── Messages ──
+      // ── Messages Subcollection ──
       match /messages/{msgId} {
-        allow read: if request.auth != null
-          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        function isChatParticipant() {
+          return isAuthenticated()
+            && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        }
 
-        // Only the sender can create a message, and they must be a participant.
-        allow create: if request.auth != null
-          && request.auth.uid == request.resource.data.senderId
-          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        allow read: if isChatParticipant();
 
-        // Participants can ONLY update 'seen' receipts and 'reactions'.
-        // Message text, senderId, and timestamps are strictly IMMUTABLE.
-        allow update: if request.auth != null
-          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen', 'reactions'])
-          && request.resource.data.senderId == resource.data.senderId
-          && request.resource.data.text == resource.data.text
-          && request.resource.data.createdAt == resource.data.createdAt;
+        // Message Creation:
+        // Caller must be chat participant and sender.
+        // Server timestamp must be enforced, seen must be false, reactions empty.
+        // Size & payload limits enforced.
+        allow create: if isChatParticipant()
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.seen == false
+          && request.resource.data.reactions == {}
+          && request.resource.data.keys().hasOnly(['senderId', 'text', 'mediaUrl', 'audioUrl', 'audioDuration', 'seen', 'createdAt', 'reactions', 'replyTo'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 2000
+          && (!('mediaUrl' in request.resource.data) || request.resource.data.mediaUrl == null || (request.resource.data.mediaUrl is string && request.resource.data.mediaUrl.size() <= 1048576))
+          && (!('audioUrl' in request.resource.data) || request.resource.data.audioUrl == null || (request.resource.data.audioUrl is string && request.resource.data.audioUrl.size() <= 1048576))
+          && (
+            request.resource.data.text.trim().size() > 0
+            || (request.resource.data.mediaUrl is string && request.resource.data.mediaUrl.size() > 0)
+            || (request.resource.data.audioUrl is string && request.resource.data.audioUrl.size() > 0)
+          );
 
-        // Participants can delete messages (e.g. deleting photos or messages).
-        allow delete: if request.auth != null
-          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        // Message Updates:
+        // Strictly separated into 3 narrow branches:
+        // 1) Text Edit (Sender only, text only, 1-hour window, unchanged metadata)
+        // 2) Read Receipt (Recipient only, false -> true only)
+        // 3) Reaction (Participant can only modify their own UID entry in reactions map)
+        allow update: if isChatParticipant() && (
+          // ── Branch 1: Sender Text Edit ──
+          (
+            request.auth.uid == resource.data.senderId
+            && resource.data.createdAt is timestamp
+            && request.time < resource.data.createdAt + duration.value(1, 'h')
+            && resource.data.mediaUrl == null
+            && resource.data.audioUrl == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt', 'isEdited'])
+            && request.resource.data.text is string
+            && request.resource.data.text.trim().size() > 0
+            && request.resource.data.text.size() <= 2000
+            && request.resource.data.editedAt == request.time
+            && request.resource.data.isEdited == true
+            && request.resource.data.senderId == resource.data.senderId
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.seen == resource.data.seen
+            && request.resource.data.reactions == resource.data.reactions
+            && (!('replyTo' in resource.data) || request.resource.data.replyTo == resource.data.replyTo)
+          )
+          // ── Branch 2: Read Receipt ──
+          || (
+            request.auth.uid != resource.data.senderId
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen'])
+            && resource.data.seen == false
+            && request.resource.data.seen == true
+            && request.resource.data.senderId == resource.data.senderId
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.text == resource.data.text
+          )
+          // ── Branch 3: Reaction Toggle ──
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions'])
+            && request.resource.data.reactions.diff(resource.data.reactions).affectedKeys().hasOnly([request.auth.uid])
+            && (!request.resource.data.reactions.keys().hasAny([request.auth.uid])
+                || (request.resource.data.reactions[request.auth.uid] is string && request.resource.data.reactions[request.auth.uid].size() <= 10))
+            && request.resource.data.senderId == resource.data.senderId
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.text == resource.data.text
+            && request.resource.data.seen == resource.data.seen
+          )
+        );
+
+        // Deleting a message: Only the sender can delete their own message.
+        // Recipient cannot delete sender's message.
+        allow delete: if isChatParticipant()
+          && request.auth.uid == resource.data.senderId;
       }
     }
 
     // ── Reports ──
-    // Any authenticated user can submit a report. Nobody can read/edit/delete.
+    // Any authenticated user can submit a report against another user.
+    // Cannot report oneself. Fields are strictly validated.
+    // Read, update, and delete are strictly forbidden to all clients.
     match /reports/{reportId} {
-      allow create: if request.auth != null
-        && request.auth.uid == request.resource.data.reporterUid;
+      allow create: if isAuthenticated()
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.reportedUid != request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() > 0
+        && request.resource.data.reason.size() <= 200
+        && (!('details' in request.resource.data) || request.resource.data.details == null || (request.resource.data.details is string && request.resource.data.details.size() <= 1000));
+
       allow read, update, delete: if false;
     }
   }

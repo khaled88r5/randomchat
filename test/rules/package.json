@@ -1,0 +1,14 @@
+{
+  "name": "firestore-rules-tests",
+  "version": "1.0.0",
+  "description": "Firestore Emulator security rules tests for RandomChat",
+  "main": "rules.test.js",
+  "scripts": {
+    "test": "mocha --timeout 20000 rules.test.js"
+  },
+  "dependencies": {
+    "@firebase/rules-unit-testing": "^3.0.4",
+    "firebase": "^10.12.0",
+    "mocha": "^10.4.0"
+  }
+}

@@ -329,6 +329,108 @@ void main() {
       lessThan(160),
     );
   });
+
+  group('Message Editing Feature Tests', () {
+    testWidgets('ChatBubble displays edited label when isEdited is true', (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            themeSettingsProvider.overrideWith(
+              (ref) => ThemeSettingsNotifier(store: _MemoryThemeSettingsStore()),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.light().copyWith(
+              extensions: <ThemeExtension<dynamic>>[
+                AppPalette.forMode(
+                  isDarkMode: false,
+                  themeColors: ChatThemeColors.presets[ChatThemePreset.whatsAppDark]!,
+                  accent: const Color(0xFF7C86B2),
+                ),
+              ],
+            ),
+            home: Scaffold(
+              body: ChatBubble(
+                text: 'Hello world',
+                isMine: true,
+                isEdited: true,
+                timestamp: DateTime.now(),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('edited'), findsOneWidget);
+    });
+
+    testWidgets('ChatBubble does not display edited label when isEdited is false', (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            themeSettingsProvider.overrideWith(
+              (ref) => ThemeSettingsNotifier(store: _MemoryThemeSettingsStore()),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.light().copyWith(
+              extensions: <ThemeExtension<dynamic>>[
+                AppPalette.forMode(
+                  isDarkMode: false,
+                  themeColors: ChatThemeColors.presets[ChatThemePreset.whatsAppDark]!,
+                  accent: const Color(0xFF7C86B2),
+                ),
+              ],
+            ),
+            home: Scaffold(
+              body: ChatBubble(
+                text: 'Unedited text',
+                isMine: true,
+                isEdited: false,
+                timestamp: DateTime.now(),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('edited'), findsNothing);
+    });
+
+    test('1-hour edit window calculation accurately determines eligibility', () {
+      final now = DateTime.now();
+
+      // Exactly 30 minutes ago -> eligible
+      final recent = now.subtract(const Duration(minutes: 30));
+      final ageRecent = now.difference(recent);
+      final bool eligibleRecent = ageRecent < const Duration(hours: 1) && !ageRecent.isNegative;
+      expect(eligibleRecent, isTrue);
+
+      // Exactly 59 minutes and 50 seconds ago -> eligible
+      final almostExpired = now.subtract(const Duration(minutes: 59, seconds: 50));
+      final ageAlmostExpired = now.difference(almostExpired);
+      final bool eligibleAlmostExpired = ageAlmostExpired < const Duration(hours: 1) && !ageAlmostExpired.isNegative;
+      expect(eligibleAlmostExpired, isTrue);
+
+      // Exactly 1 hour ago -> expired (denied at or after 1 hour)
+      final oneHourExact = now.subtract(const Duration(hours: 1));
+      final ageOneHour = now.difference(oneHourExact);
+      final bool eligibleOneHour = ageOneHour < const Duration(hours: 1) && !ageOneHour.isNegative;
+      expect(eligibleOneHour, isFalse);
+
+      // 2 hours ago -> expired
+      final old = now.subtract(const Duration(hours: 2));
+      final ageOld = now.difference(old);
+      final bool eligibleOld = ageOld < const Duration(hours: 1) && !ageOld.isNegative;
+      expect(eligibleOld, isFalse);
+
+      // Future timestamp (clock skew / tampering) -> denied
+      final future = now.add(const Duration(minutes: 5));
+      final ageFuture = now.difference(future);
+      final bool eligibleFuture = ageFuture < const Duration(hours: 1) && !ageFuture.isNegative;
+      expect(eligibleFuture, isFalse);
+    });
+  });
 }
 
 class _MemoryThemeSettingsStore extends ThemeSettingsStore {

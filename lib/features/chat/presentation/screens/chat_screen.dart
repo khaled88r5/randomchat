@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
@@ -46,6 +47,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   bool _typingActive = false;
   Future<void> _typingWriteQueue = Future<void>.value();
   Map<String, dynamic>? _replyTarget;
+  String? _editingMessageId;
+  DateTime? _editingMessageCreatedAt;
+  String? _originalEditingText;
   PromptLanguage _promptLanguage = PromptLanguage.english;
   final MiniGamePromptSelector _gamePromptSelector = MiniGamePromptSelector();
 
@@ -664,6 +668,252 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
+  void _startEditingMessage({
+    required String messageId,
+    required String currentText,
+    required DateTime createdAt,
+  }) {
+    final Duration age = DateTime.now().difference(createdAt);
+    if (age >= const Duration(hours: 1) || age.isNegative) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Editing window has expired. Messages can only be edited within 1 hour.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _editingMessageId = messageId;
+      _editingMessageCreatedAt = createdAt;
+      _originalEditingText = currentText;
+      _replyTarget = null;
+      _input.text = currentText;
+      _input.selection = TextSelection.fromPosition(
+        TextPosition(offset: _input.text.length),
+      );
+    });
+  }
+
+  void _cancelEditing() {
+    setState(() {
+      _editingMessageId = null;
+      _editingMessageCreatedAt = null;
+      _originalEditingText = null;
+      _input.clear();
+    });
+  }
+
+  Future<void> _saveEditedMessage() async {
+    if (_editingMessageId == null || _editingMessageCreatedAt == null) return;
+
+    final String messageId = _editingMessageId!;
+    final DateTime createdAt = _editingMessageCreatedAt!;
+    final String originalText = _originalEditingText ?? '';
+    final String newText = _input.text.trim();
+
+    final Duration age = DateTime.now().difference(createdAt);
+    if (age >= const Duration(hours: 1) || age.isNegative) {
+      _cancelEditing();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Editing window has expired. Changes cannot be saved.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (newText.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Message cannot be empty.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    if (newText == originalText.trim()) {
+      _cancelEditing();
+      return;
+    }
+
+    _cancelEditing();
+
+    try {
+      await ref.read(chatRepoProvider).editMessageText(
+        chatId: widget.chatId,
+        messageId: messageId,
+        newText: newText,
+        createdAt: createdAt,
+      );
+    } on FirebaseException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              e.code == 'permission-denied'
+                  ? 'Editing rejected: 1-hour window expired or permission denied.'
+                  : RequestErrorService.messageFor(e),
+            ),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to edit message: $e'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
+  }
+
+  void _showMessageOptions({
+    required String messageId,
+    required String text,
+    required String? mediaUrl,
+    required String? audioUrl,
+    required DateTime? createdAt,
+    required bool isMine,
+    required String otherName,
+    required String? myUid,
+  }) {
+    final bool isTextOnly = (mediaUrl == null || mediaUrl.isEmpty) &&
+        (audioUrl == null || audioUrl.isEmpty);
+    final Duration? age =
+        createdAt != null ? DateTime.now().difference(createdAt) : null;
+    final bool canEdit = isMine &&
+        isTextOnly &&
+        age != null &&
+        age < const Duration(hours: 1) &&
+        !age.isNegative;
+
+    showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 12),
+              if (myUid != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      for (final emoji in ['❤️', '👍', '😂', '🔥', '😮', '😢'])
+                        InkWell(
+                          borderRadius: BorderRadius.circular(20),
+                          onTap: () {
+                            Navigator.pop(sheetContext);
+                            ref.read(chatRepoProvider).toggleReaction(
+                              chatId: widget.chatId,
+                              messageId: messageId,
+                              uid: myUid,
+                              emoji: emoji,
+                            );
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Text(emoji, style: const TextStyle(fontSize: 26)),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              const Divider(),
+              if (canEdit)
+                ListTile(
+                  leading: Icon(
+                    Icons.edit_outlined,
+                    color: AppPalette.of(context).primary,
+                  ),
+                  title: const Text('Edit message'),
+                  subtitle: const Text('Allowed within 1 hour of sending'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _startEditingMessage(
+                      messageId: messageId,
+                      currentText: text,
+                      createdAt: createdAt!,
+                    );
+                  },
+                ),
+              ListTile(
+                leading: Icon(
+                  Icons.reply_rounded,
+                  color: AppPalette.of(context).subtitle,
+                ),
+                title: const Text('Reply'),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  setState(() {
+                    _replyTarget = {
+                      'messageId': messageId,
+                      'senderName': isMine ? 'You' : otherName,
+                      'text': text,
+                      'mediaUrl': mediaUrl,
+                      'audioUrl': audioUrl,
+                    };
+                  });
+                },
+              ),
+              if (text.trim().isNotEmpty)
+                ListTile(
+                  leading: Icon(
+                    Icons.copy_rounded,
+                    color: AppPalette.of(context).subtitle,
+                  ),
+                  title: const Text('Copy text'),
+                  onTap: () async {
+                    Navigator.pop(sheetContext);
+                    await Clipboard.setData(ClipboardData(text: text));
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Copied to clipboard'),
+                          duration: Duration(seconds: 2),
+                          behavior: SnackBarBehavior.floating,
+                        ),
+                      );
+                    }
+                  },
+                ),
+              if (isMine && (mediaUrl != null || audioUrl != null))
+                ListTile(
+                  leading: Icon(
+                    Icons.delete_outline_rounded,
+                    color: AppPalette.of(context).error,
+                  ),
+                  title: Text(
+                    mediaUrl != null ? 'Delete photo' : 'Delete voice note',
+                    style: TextStyle(color: AppPalette.of(context).error),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _confirmDeleteMedia(messageId);
+                  },
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> _send(
     List<String> participants, {
     String? retryMessageId,
@@ -1176,6 +1426,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
                                   final bool isSeen =
                                       (data['seen'] as bool?) ?? false;
+                                  final bool isEdited =
+                                      (data['isEdited'] as bool?) ?? false;
                                   final Map<String, dynamic>? reactions =
                                       data['reactions']
                                           as Map<String, dynamic>?;
@@ -1205,6 +1457,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                       audioDuration: audioDuration,
                                       isMine: isMine,
                                       isSeen: isSeen,
+                                      isEdited: isEdited,
                                       timestamp: ts?.toDate().toLocal(),
                                       showTail: showTail,
                                       reactions: reactions,
@@ -1225,6 +1478,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                           });
                                         }
                                       },
+                                      onLongPress: () => _showMessageOptions(
+                                        messageId: doc.id,
+                                        text: text,
+                                        mediaUrl: mediaUrl,
+                                        audioUrl: audioUrl,
+                                        createdAt: ts?.toDate().toLocal(),
+                                        isMine: isMine,
+                                        otherName: otherName,
+                                        myUid: myUid,
+                                      ),
                                       onDeleteMedia:
                                           (mediaUrl != null || audioUrl != null)
                                           ? () => _confirmDeleteMedia(doc.id)
@@ -1392,6 +1655,71 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         ),
                       ),
 
+                    // ── Edit Message Preview Banner ──
+                    if (_editingMessageId != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppPalette.of(context).surfaceVariant.withValues(
+                            alpha: 0.95,
+                          ),
+                          border: Border(
+                            left: BorderSide(
+                              color: AppPalette.of(context).primary,
+                              width: 4,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.edit_rounded,
+                              size: 18,
+                              color: AppPalette.of(context).primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    'Editing message',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12,
+                                      color: AppPalette.of(context).primary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    'Allowed within 1 hour of sending',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: AppPalette.of(context).subtitle,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _cancelEditing,
+                              child: Text(
+                                'Cancel',
+                                style: TextStyle(
+                                  color: AppPalette.of(context).error,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+
                     // ── Input bar / Voice Recorder / Banner ──
                     if (disableInput)
                       Container(
@@ -1498,12 +1826,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                     Expanded(
                                       child: TextField(
                                         controller: _input,
-                                        decoration: const InputDecoration(
-                                          hintText: 'Message',
+                                        decoration: InputDecoration(
+                                          hintText: _editingMessageId != null
+                                              ? 'Edit message...'
+                                              : 'Message',
                                           border: InputBorder.none,
                                           enabledBorder: InputBorder.none,
                                           focusedBorder: InputBorder.none,
-                                          contentPadding: EdgeInsets.symmetric(
+                                          contentPadding:
+                                              const EdgeInsets.symmetric(
                                             horizontal: 4,
                                             vertical: 12,
                                           ),
@@ -1515,7 +1846,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                             TextCapitalization.sentences,
                                         maxLines: 4,
                                         minLines: 1,
-                                        onSubmitted: (_) => _send(participants),
+                                        onSubmitted: (_) => _editingMessageId != null
+                                            ? _saveEditedMessage()
+                                            : _send(participants),
                                       ),
                                     ),
                                   ],
@@ -1525,7 +1858,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                             const SizedBox(width: 8),
 
                             // Send OR Mic Record button
-                            if (_hasText)
+                            if (_hasText || _editingMessageId != null)
                               AnimatedContainer(
                                 duration: const Duration(milliseconds: 200),
                                 width: 46,
@@ -1535,9 +1868,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                   shape: const CircleBorder(),
                                   clipBehavior: Clip.antiAlias,
                                   child: InkWell(
-                                    onTap: () => _send(participants),
+                                    onTap: () => _editingMessageId != null
+                                        ? _saveEditedMessage()
+                                        : _send(participants),
                                     child: Icon(
-                                      Icons.send_rounded,
+                                      _editingMessageId != null
+                                          ? Icons.check_rounded
+                                          : Icons.send_rounded,
                                       color: AppPalette.of(context).onPrimary,
                                       size: 20,
                                     ),

@@ -1,1 +1,37 @@
-{"firestore":{"rules":"firestore.rules","indexes":"firestore.indexes.json"},"flutter":{"platforms":{"android":{"default":{"projectId":"caht-app-1509e","appId":"1:255482422650:android:8086ed2a496171ce88a2c3","fileOutput":"android/app/google-services.json"}},"dart":{"lib/firebase_options.dart":{"projectId":"caht-app-1509e","configurations":{"android":"1:255482422650:android:8086ed2a496171ce88a2c3","ios":"1:255482422650:ios:d71c063879adefa788a2c3","macos":"1:255482422650:ios:d71c063879adefa788a2c3","web":"1:255482422650:web:5907ea0f2eacbca988a2c3","windows":"1:255482422650:web:1483ad3939e0cbc488a2c3"}}}}}}
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8088
+    },
+    "ui": {
+      "enabled": false
+    }
+  },
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "caht-app-1509e",
+          "appId": "1:255482422650:android:8086ed2a496171ce88a2c3",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "caht-app-1509e",
+          "configurations": {
+            "android": "1:255482422650:android:8086ed2a496171ce88a2c3",
+            "ios": "1:255482422650:ios:d71c063879adefa788a2c3",
+            "macos": "1:255482422650:ios:d71c063879adefa788a2c3",
+            "web": "1:255482422650:web:5907ea0f2eacbca988a2c3",
+            "windows": "1:255482422650:web:1483ad3939e0cbc488a2c3"
+          }
+        }
+      }
+    }
+  }
+}
