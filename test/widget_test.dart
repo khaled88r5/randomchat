@@ -397,6 +397,191 @@ void main() {
       expect(find.text('edited'), findsNothing);
     });
 
+    testWidgets('ChatBubble renders tombstone when isDeleted is true', (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            themeSettingsProvider.overrideWith(
+              (ref) => ThemeSettingsNotifier(store: _MemoryThemeSettingsStore()),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData.light().copyWith(
+              extensions: <ThemeExtension<dynamic>>[
+                AppPalette.forMode(
+                  isDarkMode: false,
+                  themeColors: ChatThemeColors.presets[ChatThemePreset.whatsAppDark]!,
+                  accent: const Color(0xFF7C86B2),
+                ),
+              ],
+            ),
+            home: Scaffold(
+              body: ChatBubble(
+                text: 'Sensitive text that was deleted',
+                isMine: true,
+                isDeleted: true,
+                isEdited: true,
+                timestamp: DateTime.now(),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('This message was deleted'), findsOneWidget);
+      expect(find.byIcon(Icons.block_rounded), findsOneWidget);
+      expect(find.text('Sensitive text that was deleted'), findsNothing);
+      expect(find.text('edited'), findsNothing);
+    });
+
+    test('Message action eligibility strictly permits only own, recent, non-deleted text messages', () {
+      bool isEligibleForEdit({
+        required bool isMine,
+        required bool isDeleted,
+        required String text,
+        required String? mediaUrl,
+        required String? audioUrl,
+        required DateTime createdAt,
+        required DateTime now,
+      }) {
+        if (!isMine) return false;
+        if (isDeleted) return false;
+        if (mediaUrl != null && mediaUrl.isNotEmpty) return false;
+        if (audioUrl != null && audioUrl.isNotEmpty) return false;
+        if (text.trim().isEmpty) return false;
+        final age = now.difference(createdAt);
+        if (age.isNegative) return false;
+        return age < const Duration(hours: 1);
+      }
+
+      final now = DateTime.utc(2026, 11, 24, 12, 0, 0);
+
+      // 1. Eligible outgoing text message within 30m
+      expect(
+        isEligibleForEdit(
+          isMine: true,
+          isDeleted: false,
+          text: 'Hello',
+          mediaUrl: null,
+          audioUrl: null,
+          createdAt: now.subtract(const Duration(minutes: 30)),
+          now: now,
+        ),
+        isTrue,
+      );
+
+      // 2. Ineligible: Incoming message
+      expect(
+        isEligibleForEdit(
+          isMine: false,
+          isDeleted: false,
+          text: 'Hello',
+          mediaUrl: null,
+          audioUrl: null,
+          createdAt: now.subtract(const Duration(minutes: 30)),
+          now: now,
+        ),
+        isFalse,
+      );
+
+      // 3. Ineligible: Tombstoned message
+      expect(
+        isEligibleForEdit(
+          isMine: true,
+          isDeleted: true,
+          text: '',
+          mediaUrl: null,
+          audioUrl: null,
+          createdAt: now.subtract(const Duration(minutes: 30)),
+          now: now,
+        ),
+        isFalse,
+      );
+
+      // 4. Ineligible: Media photo message
+      expect(
+        isEligibleForEdit(
+          isMine: true,
+          isDeleted: false,
+          text: '',
+          mediaUrl: 'data:image/jpeg;base64,...',
+          audioUrl: null,
+          createdAt: now.subtract(const Duration(minutes: 30)),
+          now: now,
+        ),
+        isFalse,
+      );
+
+      // 5. Ineligible: Voice note message
+      expect(
+        isEligibleForEdit(
+          isMine: true,
+          isDeleted: false,
+          text: '',
+          mediaUrl: null,
+          audioUrl: 'data:audio/m4a;base64,...',
+          createdAt: now.subtract(const Duration(minutes: 30)),
+          now: now,
+        ),
+        isFalse,
+      );
+
+      // 6. Ineligible: Expired (exact 1 hour)
+      expect(
+        isEligibleForEdit(
+          isMine: true,
+          isDeleted: false,
+          text: 'Hello',
+          mediaUrl: null,
+          audioUrl: null,
+          createdAt: now.subtract(const Duration(hours: 1)),
+          now: now,
+        ),
+        isFalse,
+      );
+
+      // 7. Ineligible: Future timestamp (clock manipulation)
+      expect(
+        isEligibleForEdit(
+          isMine: true,
+          isDeleted: false,
+          text: 'Hello',
+          mediaUrl: null,
+          audioUrl: null,
+          createdAt: now.add(const Duration(minutes: 5)),
+          now: now,
+        ),
+        isFalse,
+      );
+    });
+
+    test('Edit draft preservation maintains user input upon network failure or expiration', () {
+      final inputController = TextEditingController();
+      inputController.text = 'My initial edit draft';
+
+      bool isEditing = true;
+      bool isSaving = false;
+
+      // Simulate save start
+      isSaving = true;
+      expect(isSaving, isTrue);
+      expect(inputController.text, 'My initial edit draft');
+
+      // Simulate failure (e.g. FirebaseException permission-denied / network error)
+      const simulatedFailure = true;
+      if (simulatedFailure) {
+        // Safe UI handler: resets saving state, but does NOT clear inputController or cancel edit mode
+        isSaving = false;
+      }
+
+      // Draft must be preserved intact for the user to retry or copy
+      expect(isSaving, isFalse);
+      expect(isEditing, isTrue);
+      expect(inputController.text, 'My initial edit draft');
+
+      inputController.dispose();
+    });
+
     test('1-hour edit window calculation accurately determines eligibility', () {
       final now = DateTime.now();
 

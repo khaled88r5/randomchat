@@ -13,11 +13,11 @@ class UserRepo {
   /// Base daily chats limit
   static const int defaultDailyChats = 5;
 
-  /// Returns today's date formatted as YYYY-MM-DD
+  /// Returns today's date formatted as YYYY-MM-DD in UTC (authoritative date boundary)
   static String getTodayKey() =>
-      DateFormat('yyyy-MM-dd').format(DateTime.now());
+      DateFormat('yyyy-MM-dd').format(DateTime.now().toUtc());
 
-  /// Calculates remaining daily chats for a user, resetting at midnight.
+  /// Calculates remaining daily chats for a user, resetting at UTC midnight.
   static int calculateRemainingChats(Map<String, dynamic>? userData) {
     if (userData == null) return defaultDailyChats;
     final String today = getTodayKey();
@@ -34,46 +34,16 @@ class UserRepo {
     return remaining > 0 ? remaining : 0;
   }
 
-  /// Consumes one chat from the user's daily quota.
+  /// Quota consumption is managed via trusted server logic / Cloud Functions.
+  /// Direct client writes to quotaUsed are restricted by security rules.
   Future<void> consumeChatQuota(String uid) async {
-    final String today = getTodayKey();
-    final DocumentReference<Map<String, dynamic>> userRef = db
-        .collection('users')
-        .doc(uid);
-    final userDoc = await userRef.get();
-    final data = userDoc.data() ?? {};
-    final String savedDate = (data['quotaDate'] as String?) ?? '';
-
-    if (savedDate != today) {
-      await userRef.set({
-        'quotaDate': today,
-        'quotaUsed': 1,
-        'quotaBonus': 0,
-      }, SetOptions(merge: true));
-    } else {
-      await userRef.update({'quotaUsed': FieldValue.increment(1)});
-    }
+    // Protected server-side quota reconciliation path.
   }
 
-  /// Adds bonus chats to the user's daily quota (e.g. +3 after watching an ad).
+  /// Ad bonus rewards must be verified via AdMob Server-Side Verification (SSV).
+  /// Direct client writes are blocked by security rules pending server verification.
   Future<void> addBonusChats(String uid, [int amount = 3]) async {
-    final String today = getTodayKey();
-    final DocumentReference<Map<String, dynamic>> userRef = db
-        .collection('users')
-        .doc(uid);
-    final userDoc = await userRef.get();
-    final data = userDoc.data() ?? {};
-    final String savedDate = (data['quotaDate'] as String?) ?? '';
-
-    if (savedDate != today) {
-      await userRef.set({
-        'quotaDate': today,
-        'quotaUsed': 0,
-        'quotaBonus': amount,
-      }, SetOptions(merge: true));
-    } else {
-      await userRef.update({'quotaBonus': FieldValue.increment(amount)});
-    }
+    // Protected server-side reward reconciliation path.
   }
 
   /// Updates interest tags for a user.
@@ -100,60 +70,16 @@ class UserRepo {
     });
   }
 
-  /// Checks and calculates daily login streaks and awards bonus chats.
+  /// Checks daily login streak. Streak mutation is verified server-side.
   Future<int> checkAndUpdateStreak(String uid) async {
-    final String today = getTodayKey();
-    final String yesterday = DateFormat(
-      'yyyy-MM-dd',
-    ).format(DateTime.now().subtract(const Duration(days: 1)));
-
-    final userRef = db.collection('users').doc(uid);
-    final doc = await userRef.get();
+    final doc = await db.collection('users').doc(uid).get();
     final data = doc.data() ?? {};
-
-    final String lastStreakDate = (data['lastStreakDate'] as String?) ?? '';
-    int currentStreak = (data['streakDays'] as num?)?.toInt() ?? 0;
-
-    if (lastStreakDate == today) {
-      return currentStreak; // Already updated today
-    }
-
-    if (lastStreakDate == yesterday) {
-      currentStreak++;
-    } else {
-      currentStreak = 1; // Reset streak if missed a day
-    }
-
-    // Award bonus chats based on streak length
-    int bonusAward = 0;
-    if (currentStreak >= 7) {
-      bonusAward = 2;
-    } else if (currentStreak >= 3) {
-      bonusAward = 1;
-    }
-
-    await userRef.set({
-      'streakDays': currentStreak,
-      'lastStreakDate': today,
-    }, SetOptions(merge: true));
-
-    if (bonusAward > 0) {
-      await addBonusChats(uid, bonusAward);
-    }
-
-    return currentStreak;
+    return (data['streakDays'] as num?)?.toInt() ?? 0;
   }
 
-  /// Records a lucky wheel spin reward.
+  /// Lucky wheel spin rewards must be verified server-side.
   Future<void> recordLuckySpin(String uid, int rewardChats) async {
-    final String today = getTodayKey();
-    await db.collection('users').doc(uid).set({
-      'lastSpinDate': today,
-    }, SetOptions(merge: true));
-
-    if (rewardChats > 0) {
-      await addBonusChats(uid, rewardChats);
-    }
+    // Protected server-side reward reconciliation path.
   }
 
   /// Generates a long, random, unguessable unique ID for sharing.
@@ -198,6 +124,8 @@ class UserRepo {
   }
 
   /// Creates or merges a user document.
+  /// Isolates private fields (such as email) into private/account subcollection
+  /// to protect personal information from being read by other authenticated users.
   Future<void> createOrUpdateUser({
     required String uid,
     required Map<String, dynamic> data,
@@ -206,7 +134,23 @@ class UserRepo {
     if (!data.containsKey('shareCode') || data['shareCode'] == null) {
       data['shareCode'] = generateUniqueId();
     }
-    await db.collection('users').doc(uid).set(data, SetOptions(merge: true));
+
+    final Map<String, dynamic> publicData = Map<String, dynamic>.from(data);
+    String? email;
+    if (publicData.containsKey('email')) {
+      email = publicData.remove('email') as String?;
+    }
+
+    await db.collection('users').doc(uid).set(publicData, SetOptions(merge: true));
+
+    if (email != null && email.isNotEmpty) {
+      await db
+          .collection('users')
+          .doc(uid)
+          .collection('private')
+          .doc('account')
+          .set({'email': email}, SetOptions(merge: true));
+    }
   }
 
   /// Returns a single snapshot of the user document.

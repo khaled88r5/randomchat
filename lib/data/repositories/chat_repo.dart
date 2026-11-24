@@ -135,9 +135,10 @@ class ChatRepo {
 
     final Map<String, dynamic> chatUpdates = <String, dynamic>{
       'lastMessage': displayMessage,
+      'lastMessageId': msgRef.id,
       'lastTimestamp': FieldValue.serverTimestamp(),
       'unreadBy': unreadBy,
-      'deletedBy': <String>[], // Un-hide for participants on new message
+      'deletedBy': FieldValue.arrayRemove([senderId]), // Only un-hide for sender
       'isTyping_$senderId': false, // Reset typing status on send
     };
 
@@ -256,19 +257,18 @@ class ChatRepo {
     });
 
     // Keep chat lastMessage preview consistent if this was the latest message,
-    // without altering ordering timestamps or unread counts.
+    // using a transaction to avoid overwriting a newer message's preview.
     try {
-      final latestMsgs = await chatRef
-          .collection('messages')
-          .orderBy('createdAt', descending: true)
-          .limit(1)
-          .get();
-
-      if (latestMsgs.docs.isNotEmpty && latestMsgs.docs.first.id == messageId) {
-        await chatRef.update(<String, dynamic>{
-          'lastMessage': sanitized,
-        });
-      }
+      await db.runTransaction<void>((transaction) async {
+        final chatDoc = await transaction.get(chatRef);
+        if (!chatDoc.exists) return;
+        final data = chatDoc.data() ?? {};
+        if (data['lastMessageId'] == messageId) {
+          transaction.update(chatRef, <String, dynamic>{
+            'lastMessage': sanitized,
+          });
+        }
+      });
     } catch (e) {
       debugPrint('Could not update lastMessage preview on edit: $e');
     }
@@ -333,7 +333,8 @@ class ChatRepo {
     } catch (_) {}
   }
 
-  /// Deletes a specific message (e.g. photo) for both sides in the chat.
+  /// Soft-deletes (tombstones) a specific message for both sides in the chat.
+  /// Hard deletes are forbidden to prevent restarting creation time / identity reuse.
   Future<void> deleteMessage({
     required String chatId,
     required String messageId,
@@ -345,77 +346,39 @@ class ChatRepo {
         .collection('messages')
         .doc(messageId);
 
-    await msgRef.delete();
+    await msgRef.update(<String, dynamic>{
+      'isDeleted': true,
+      'deletedAt': FieldValue.serverTimestamp(),
+      'text': '',
+      'mediaUrl': null,
+      'audioUrl': null,
+    });
 
-    // Check and update lastMessage if needed
+    // Check and update lastMessage if this was the latest message
     try {
-      final latestMsgs = await chatRef
-          .collection('messages')
-          .orderBy('createdAt', descending: true)
-          .limit(1)
-          .get();
-
-      if (latestMsgs.docs.isNotEmpty) {
-        final latestData = latestMsgs.docs.first.data();
-        final String text = (latestData['text'] as String?) ?? '';
-        final String? mediaUrl = latestData['mediaUrl'] as String?;
-        final String displayMessage = text.trim().isNotEmpty
-            ? text.trim()
-            : (mediaUrl != null ? '📷 Photo' : '');
-        await chatRef.update({
-          'lastMessage': displayMessage,
-          'lastTimestamp':
-              latestData['createdAt'] ?? FieldValue.serverTimestamp(),
-        });
-      } else {
-        await chatRef.update({'lastMessage': null});
-      }
+      await db.runTransaction<void>((transaction) async {
+        final chatDoc = await transaction.get(chatRef);
+        if (!chatDoc.exists) return;
+        final data = chatDoc.data() ?? {};
+        if (data['lastMessageId'] == messageId) {
+          transaction.update(chatRef, <String, dynamic>{
+            'lastMessage': 'Message deleted',
+          });
+        }
+      });
     } catch (_) {}
   }
 
-  /// Marks the chat as deleted for a user. If all participants have deleted it,
-  /// completely removes the chat document and all its messages subcollection docs.
+  /// Marks the chat as deleted for a user.
+  /// Final cleanup of subcollections is delegated to server-side automation.
   Future<void> deleteChat({required String chatId, required String uid}) async {
     final DocumentReference<Map<String, dynamic>> chatRef = db
         .collection('chats')
         .doc(chatId);
 
-    try {
-      final doc = await chatRef.get();
-      if (!doc.exists) return;
-
-      final data = doc.data() ?? {};
-      final List<dynamic> participants = List.from(data['participants'] ?? []);
-      final List<dynamic> deletedBy = List.from(data['deletedBy'] ?? []);
-
-      if (!deletedBy.contains(uid)) {
-        deletedBy.add(uid);
-      }
-
-      // If every participant has deleted the chat, delete it completely
-      final bool allDeleted =
-          participants.isNotEmpty &&
-          participants.every((p) => deletedBy.contains(p));
-
-      if (allDeleted) {
-        // Delete all messages subcollection
-        final messages = await chatRef.collection('messages').get();
-        final WriteBatch batch = db.batch();
-        for (final m in messages.docs) {
-          batch.delete(m.reference);
-        }
-        batch.delete(chatRef);
-        await batch.commit();
-      } else {
-        await chatRef.update({
-          'deletedBy': FieldValue.arrayUnion([uid]),
-        });
-      }
-    } catch (_) {
-      await chatRef.update({
-        'deletedBy': FieldValue.arrayUnion([uid]),
-      });
-    }
+    await chatRef.update({
+      'deletedBy': FieldValue.arrayUnion([uid]),
+    });
   }
 
   /// Blocks a user: updates blocker's blockedUids array and updates chat's blockedBy array.

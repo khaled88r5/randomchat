@@ -11,13 +11,19 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == uid;
     }
 
+    function isUserBlocked(userA, userB) {
+      return exists(/databases/$(database)/documents/users/$(userA))
+        && 'blockedUids' in get(/databases/$(database)/documents/users/$(userA)).data
+        && get(/databases/$(database)/documents/users/$(userA)).data.blockedUids.hasAny([userB]);
+    }
+
     // ── Users ──
     match /users/{uid} {
-      // Authenticated users can read public profiles (needed for discovery, matching, and chat info).
+      // Authenticated users can read public user discovery profiles.
       allow read: if isAuthenticated();
 
       // Only the user themselves can create their profile doc, and they must start with clean defaults.
-      // Quota and moderation fields cannot be created with inflated/forged values.
+      // Quota, streak, and moderation fields cannot be created with forged non-zero values.
       allow create: if isUser(uid)
         && request.resource.data.uid == uid
         && (!('isReported' in request.resource.data) || request.resource.data.isReported == false)
@@ -26,20 +32,38 @@ service cloud.firestore {
         && (!('quotaUsed' in request.resource.data) || request.resource.data.quotaUsed == 0)
         && (!('streakDays' in request.resource.data) || request.resource.data.streakDays == 0);
 
-      // Only the document owner can update their own profile.
-      // Moderation flags (isReported, reportCount) can NEVER be modified by any client write.
-      // Quota, streak, and bonus fields cannot be arbitrarily manipulated.
+      // Only the document owner can update their profile.
+      // Protected server-managed fields can NEVER be modified by direct client writes:
+      // isReported, reportCount, quotaBonus, quotaUsed, quotaDate, streakDays, lastStreakDate, lastSpinDate.
       allow update: if isUser(uid)
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isReported', 'reportCount'])
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['quotaBonus'])
-            || request.resource.data.quotaBonus <= (('quotaBonus' in resource.data ? resource.data.quotaBonus : 0) + 5))
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['quotaUsed'])
-            || request.resource.data.quotaUsed == (('quotaUsed' in resource.data ? resource.data.quotaUsed : 0) + 1)
-            || request.resource.data.quotaUsed == 1)
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['streakDays'])
-            || request.resource.data.streakDays <= (('streakDays' in resource.data ? resource.data.streakDays : 0) + 1));
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'isReported',
+          'reportCount',
+          'quotaBonus',
+          'quotaUsed',
+          'quotaDate',
+          'streakDays',
+          'lastStreakDate',
+          'lastSpinDate'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'photoUrl',
+          'status',
+          'interests',
+          'customTags',
+          'showInDiscover',
+          'shareCode',
+          'lastActiveAt',
+          'blockedUids'
+        ]);
 
       allow delete: if false;
+
+      // Private user subcollection for account-specific private data (e.g. email)
+      match /private/{docId} {
+        allow read, write: if isUser(uid);
+      }
     }
 
     // ── Chats ──
@@ -48,12 +72,17 @@ service cloud.firestore {
         return isAuthenticated() && request.auth.uid in resource.data.participants;
       }
 
+      function getOtherParticipant(participants) {
+        return participants[0] == request.auth.uid ? participants[1] : participants[0];
+      }
+
       // Participants can read their own chats.
       allow read: if isParticipant();
 
       // Creating a new 1-on-1 chat:
-      // Validates exactly 2 distinct participants, authenticated caller must be one of them,
-      // creatorId must match caller, source must be valid, initial state clean.
+      // Exactly 2 distinct participants, caller must be one of them and must be creatorId.
+      // Initial permission flags MUST NOT be pre-granted on chat creation.
+      // Users must not have blocked each other at the user profile level.
       allow create: if isAuthenticated()
         && request.resource.data.participants is list
         && request.resource.data.participants.size() == 2
@@ -62,50 +91,74 @@ service cloud.firestore {
         && request.resource.data.creatorId == request.auth.uid
         && request.resource.data.source in ['random', 'id']
         && request.resource.data.deletedBy == []
-        && request.resource.data.blockedBy == [];
+        && request.resource.data.blockedBy == []
+        && !request.resource.data.keys().hasAny([
+          'allowMedia_' + request.auth.uid,
+          'allowVoice_' + request.auth.uid,
+          'allowMedia_' + getOtherParticipant(request.resource.data.participants),
+          'allowVoice_' + getOtherParticipant(request.resource.data.participants)
+        ])
+        // Verify neither participant has blocked the other in their user profile
+        && !isUserBlocked(request.auth.uid, getOtherParticipant(request.resource.data.participants))
+        && !isUserBlocked(getOtherParticipant(request.resource.data.participants), request.auth.uid);
 
       // Updating an existing chat:
-      // Existing participants only. Membership & identity fields (participants, creatorId, source)
-      // are STRICTLY IMMUTABLE.
+      // Membership and identity fields are strictly IMMUTABLE.
       allow update: if isParticipant()
         && request.resource.data.participants == resource.data.participants
         && request.resource.data.creatorId == resource.data.creatorId
         && request.resource.data.source == resource.data.source
         && (
-          // 1. Message sending metadata update (lastMessage, lastTimestamp, unreadBy, unreadCount, deletedBy, typing reset)
+          // 1. Message sending metadata update:
+          // Must link to a real message in the subcollection created by caller.
+          // unreadCount of other user can only increment by 1.
+          // Sender cannot clear recipient from deletedBy.
           (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'lastMessage',
+              'lastMessageId',
               'lastTimestamp',
               'unreadBy',
               'deletedBy',
               'isTyping_' + request.auth.uid,
-              'unreadCount_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
+              'unreadCount_' + getOtherParticipant(resource.data.participants)
             ])
-            && request.resource.data.diff(resource.data).affectedKeys().hasAll(['lastMessage', 'lastTimestamp'])
-            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deletedBy']) || request.resource.data.deletedBy == [])
+            && request.resource.data.diff(resource.data).affectedKeys().hasAll(['lastMessage', 'lastMessageId', 'lastTimestamp'])
+            && request.resource.data.lastTimestamp == request.time
+            && request.resource.data.lastMessageId is string
+            && exists(/databases/$(database)/documents/chats/$(chatId)/messages/$(request.resource.data.lastMessageId))
+            && get(/databases/$(database)/documents/chats/$(chatId)/messages/$(request.resource.data.lastMessageId)).data.senderId == request.auth.uid
+            && (!('unreadCount_' + getOtherParticipant(resource.data.participants) in request.resource.data)
+                || request.resource.data['unreadCount_' + getOtherParticipant(resource.data.participants)] == (('unreadCount_' + getOtherParticipant(resource.data.participants) in resource.data) ? resource.data['unreadCount_' + getOtherParticipant(resource.data.participants)] + 1 : 1))
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deletedBy'])
+                || (
+                  resource.data.deletedBy.toSet().difference(request.resource.data.deletedBy.toSet()).hasOnly([request.auth.uid])
+                  && request.resource.data.deletedBy.toSet().difference(resource.data.deletedBy.toSet()).size() == 0
+                ))
           )
-          // 2. Caller's typing status update
+          // 2. Typing status update (caller only)
           || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'isTyping_' + request.auth.uid,
             'typingAt_' + request.auth.uid
           ])
-          // 3. Mark as read: caller resets own unread count and removes self from unreadBy
+          // 3. Mark as read: caller zeroes own unread count, removes only self from unreadBy
           || (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'unreadBy',
               'unreadCount_' + request.auth.uid
             ])
             && request.resource.data['unreadCount_' + request.auth.uid] == 0
+            && resource.data.unreadBy.toSet().difference(request.resource.data.unreadBy.toSet()).hasOnly([request.auth.uid])
+            && request.resource.data.unreadBy.toSet().difference(resource.data.unreadBy.toSet()).size() == 0
           )
-          // 4. Hiding chat: caller adds/removes self from deletedBy
+          // 4. Hiding chat: caller adds/removes only self in deletedBy
           || (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletedBy'])
             && request.resource.data.deletedBy is list
             && request.resource.data.deletedBy.toSet().difference(resource.data.deletedBy.toSet()).hasOnly([request.auth.uid])
             && resource.data.deletedBy.toSet().difference(request.resource.data.deletedBy.toSet()).hasOnly([request.auth.uid])
           )
-          // 5. Blocking chat: caller adds/removes self from blockedBy
+          // 5. Blocking chat: caller adds/removes only self in blockedBy
           || (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['blockedBy'])
             && request.resource.data.blockedBy is list
@@ -113,17 +166,27 @@ service cloud.firestore {
             && resource.data.blockedBy.toSet().difference(request.resource.data.blockedBy.toSet()).hasOnly([request.auth.uid])
           )
           // 6. Consent direction: Caller can ONLY grant/revoke permission for the OTHER participant, NEVER for themselves!
-          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'allowMedia_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
-          ])
-          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'allowVoice_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
-          ])
-          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'allowMedia_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0]),
-            'allowVoice_' + (resource.data.participants[0] == request.auth.uid ? resource.data.participants[1] : resource.data.participants[0])
-          ])
-          // 7. Message timer / disappearing messages setting
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'allowMedia_' + getOtherParticipant(resource.data.participants)
+            ])
+            && request.resource.data['allowMedia_' + getOtherParticipant(resource.data.participants)] is bool
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'allowVoice_' + getOtherParticipant(resource.data.participants)
+            ])
+            && request.resource.data['allowVoice_' + getOtherParticipant(resource.data.participants)] is bool
+          )
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'allowMedia_' + getOtherParticipant(resource.data.participants),
+              'allowVoice_' + getOtherParticipant(resource.data.participants)
+            ])
+            && request.resource.data['allowMedia_' + getOtherParticipant(resource.data.participants)] is bool
+            && request.resource.data['allowVoice_' + getOtherParticipant(resource.data.participants)] is bool
+          )
+          // 7. Disappearing timer setting
           || (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['disappearingSeconds'])
             && request.resource.data.disappearingSeconds in [0, 3600, 86400]
@@ -137,26 +200,26 @@ service cloud.firestore {
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantPhotos'])
             && request.resource.data.participantPhotos.diff(resource.data.participantPhotos).affectedKeys().hasOnly([request.auth.uid])
           )
-          // 9. Last message preview update on message edit or message deletion
+          // 9. Last message preview update on message edit:
+          // Must link to the edited message and cannot alter order timestamps or unread counts.
           || (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage'])
             && (request.resource.data.lastMessage == null || (request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 2000))
           )
-          || (
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'lastTimestamp'])
-            && (request.resource.data.lastMessage == null || (request.resource.data.lastMessage is string && request.resource.data.lastMessage.size() <= 2000))
-          )
         );
 
-      // Deleting a chat doc is only permitted when both participants have marked it deleted
-      allow delete: if isParticipant()
-        && resource.data.participants.toSet().difference(resource.data.deletedBy.toSet()).size() == 0;
+      // Deleting chat doc is forbidden for clients. Deletion is represented by deletedBy state.
+      allow delete: if false;
 
       // ── Messages Subcollection ──
       match /messages/{msgId} {
+        function getChatData() {
+          return get(/databases/$(database)/documents/chats/$(chatId)).data;
+        }
+
         function isChatParticipant() {
           return isAuthenticated()
-            && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+            && request.auth.uid in getChatData().participants;
         }
 
         allow read: if isChatParticipant();
@@ -164,12 +227,14 @@ service cloud.firestore {
         // Message Creation:
         // Caller must be chat participant and sender.
         // Server timestamp must be enforced, seen must be false, reactions empty.
-        // Size & payload limits enforced.
+        // Blocking must be enforced: neither user has blocked the chat or each other.
+        // Media/Voice consent must be enforced: recipient must have granted consent.
         allow create: if isChatParticipant()
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.createdAt == request.time
           && request.resource.data.seen == false
           && request.resource.data.reactions == {}
+          && (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted == false)
           && request.resource.data.keys().hasOnly(['senderId', 'text', 'mediaUrl', 'audioUrl', 'audioDuration', 'seen', 'createdAt', 'reactions', 'replyTo'])
           && request.resource.data.text is string
           && request.resource.data.text.size() <= 2000
@@ -179,13 +244,41 @@ service cloud.firestore {
             request.resource.data.text.trim().size() > 0
             || (request.resource.data.mediaUrl is string && request.resource.data.mediaUrl.size() > 0)
             || (request.resource.data.audioUrl is string && request.resource.data.audioUrl.size() > 0)
+          )
+          // ── Blocking enforcement on send ──
+          && (!('blockedBy' in getChatData()) || !getChatData().blockedBy.hasAny([
+            request.auth.uid,
+            getOtherParticipant(getChatData().participants)
+          ]))
+          && !isUserBlocked(request.auth.uid, getOtherParticipant(getChatData().participants))
+          && !isUserBlocked(getOtherParticipant(getChatData().participants), request.auth.uid)
+          // ── Media consent enforcement on send ──
+          && (
+            !('mediaUrl' in request.resource.data)
+            || request.resource.data.mediaUrl == null
+            || request.resource.data.mediaUrl == ''
+            || (
+              ('allowMedia_' + request.auth.uid in getChatData())
+              && getChatData()['allowMedia_' + request.auth.uid] == true
+            )
+          )
+          // ── Voice consent enforcement on send ──
+          && (
+            !('audioUrl' in request.resource.data)
+            || request.resource.data.audioUrl == null
+            || request.resource.data.audioUrl == ''
+            || (
+              ('allowVoice_' + request.auth.uid in getChatData())
+              && getChatData()['allowVoice_' + request.auth.uid] == true
+            )
           );
 
         // Message Updates:
-        // Strictly separated into 3 narrow branches:
-        // 1) Text Edit (Sender only, text only, 1-hour window, unchanged metadata)
+        // Strictly separated into 4 narrow branches:
+        // 1) Text Edit (Sender only, text only, 1-hour window, non-tombstoned)
         // 2) Read Receipt (Recipient only, false -> true only)
         // 3) Reaction (Participant can only modify their own UID entry in reactions map)
+        // 4) Tombstone / Soft-Delete (Sender only, marks isDeleted: true, cannot be undone)
         allow update: if isChatParticipant() && (
           // ── Branch 1: Sender Text Edit ──
           (
@@ -194,6 +287,8 @@ service cloud.firestore {
             && request.time < resource.data.createdAt + duration.value(1, 'h')
             && resource.data.mediaUrl == null
             && resource.data.audioUrl == null
+            && (!('isDeleted' in resource.data) || resource.data.isDeleted == false)
+            && (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted == false)
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt', 'isEdited'])
             && request.resource.data.text is string
             && request.resource.data.text.trim().size() > 0
@@ -227,26 +322,43 @@ service cloud.firestore {
             && request.resource.data.text == resource.data.text
             && request.resource.data.seen == resource.data.seen
           )
+          // ── Branch 4: Tombstone / Soft-Delete ──
+          || (
+            request.auth.uid == resource.data.senderId
+            && (!('isDeleted' in resource.data) || resource.data.isDeleted == false)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isDeleted', 'deletedAt', 'text', 'mediaUrl', 'audioUrl'])
+            && request.resource.data.isDeleted == true
+            && request.resource.data.deletedAt == request.time
+            && request.resource.data.text == ''
+            && request.resource.data.mediaUrl == null
+            && request.resource.data.audioUrl == null
+            && request.resource.data.senderId == resource.data.senderId
+            && request.resource.data.createdAt == resource.data.createdAt
+          )
         );
 
-        // Deleting a message: Only the sender can delete their own message.
-        // Recipient cannot delete sender's message.
-        allow delete: if isChatParticipant()
-          && request.auth.uid == resource.data.senderId;
+        // Hard deletes are strictly forbidden to all clients.
+        // Prevents deleting and recreating with a fresh timestamp.
+        allow delete: if false;
       }
     }
 
     // ── Reports ──
-    // Any authenticated user can submit a report against another user.
-    // Cannot report oneself. Fields are strictly validated.
-    // Read, update, and delete are strictly forbidden to all clients.
+    // Document ID MUST be collision-safe: reporterUid_reportedUid.
+    // Enforces strictly 1 report per reporter-target pair.
+    // Target must exist, cannot report oneself, caller must be authenticated reporter.
     match /reports/{reportId} {
       allow create: if isAuthenticated()
+        && reportId == request.auth.uid + '_' + request.resource.data.reportedUid
         && request.resource.data.reporterUid == request.auth.uid
         && request.resource.data.reportedUid != request.auth.uid
+        && request.resource.data.reportedUid is string
+        && request.resource.data.reportedUid.size() > 0
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.reportedUid))
         && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly(['reporterUid', 'reportedUid', 'reason', 'details', 'createdAt'])
         && request.resource.data.reason is string
-        && request.resource.data.reason.size() > 0
+        && request.resource.data.reason.trim().size() > 0
         && request.resource.data.reason.size() <= 200
         && (!('details' in request.resource.data) || request.resource.data.details == null || (request.resource.data.details is string && request.resource.data.details.size() <= 1000));
 

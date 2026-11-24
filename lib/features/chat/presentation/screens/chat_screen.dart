@@ -50,6 +50,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   String? _editingMessageId;
   DateTime? _editingMessageCreatedAt;
   String? _originalEditingText;
+  bool _isSavingEdit = false;
   PromptLanguage _promptLanguage = PromptLanguage.english;
   final MiniGamePromptSelector _gamePromptSelector = MiniGamePromptSelector();
 
@@ -673,6 +674,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     required String currentText,
     required DateTime createdAt,
   }) {
+    if (_isSavingEdit) return;
+
     final Duration age = DateTime.now().difference(createdAt);
     if (age >= const Duration(hours: 1) || age.isNegative) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -697,6 +700,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   }
 
   void _cancelEditing() {
+    if (_isSavingEdit) return;
     setState(() {
       _editingMessageId = null;
       _editingMessageCreatedAt = null;
@@ -707,6 +711,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
   Future<void> _saveEditedMessage() async {
     if (_editingMessageId == null || _editingMessageCreatedAt == null) return;
+    if (_isSavingEdit) return; // Prevent duplicate clicks/submissions
 
     final String messageId = _editingMessageId!;
     final DateTime createdAt = _editingMessageCreatedAt!;
@@ -715,11 +720,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
     final Duration age = DateTime.now().difference(createdAt);
     if (age >= const Duration(hours: 1) || age.isNegative) {
-      _cancelEditing();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Editing window has expired. Changes cannot be saved.'),
+            content: Text('Editing window has expired. Changes cannot be saved. Your draft is preserved.'),
+            backgroundColor: Colors.redAccent,
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -737,12 +742,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       return;
     }
 
+    // If unchanged, simply dismiss without a database write
     if (newText == originalText.trim()) {
       _cancelEditing();
       return;
     }
 
-    _cancelEditing();
+    // Set in-flight state without clearing the input draft
+    setState(() => _isSavingEdit = true);
 
     try {
       await ref.read(chatRepoProvider).editMessageText(
@@ -751,24 +758,48 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         newText: newText,
         createdAt: createdAt,
       );
-    } on FirebaseException catch (e) {
+
+      // Server accepted edit -> clear draft and exit edit mode
       if (mounted) {
+        setState(() {
+          _isSavingEdit = false;
+          _editingMessageId = null;
+          _editingMessageCreatedAt = null;
+          _originalEditingText = null;
+          _input.clear();
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Message edited successfully.'),
+            duration: Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } on FirebaseException catch (e) {
+      // Server rejected -> keep draft in input for the user
+      if (mounted) {
+        setState(() => _isSavingEdit = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               e.code == 'permission-denied'
-                  ? 'Editing rejected: 1-hour window expired or permission denied.'
+                  ? 'Editing rejected: 1-hour window expired or permission denied. Your draft is preserved.'
                   : RequestErrorService.messageFor(e),
             ),
+            backgroundColor: AppPalette.of(context).error,
             behavior: SnackBarBehavior.floating,
           ),
         );
       }
     } catch (e) {
+      // Network/offline/unknown error -> keep draft in input
       if (mounted) {
+        setState(() => _isSavingEdit = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to edit message: $e'),
+            content: Text('Failed to edit message: $e. Your draft is preserved.'),
+            backgroundColor: AppPalette.of(context).error,
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -785,7 +816,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     required bool isMine,
     required String otherName,
     required String? myUid,
+    bool isDeleted = false,
   }) {
+    if (isDeleted) return;
+
     final bool isTextOnly = (mediaUrl == null || mediaUrl.isEmpty) &&
         (audioUrl == null || audioUrl.isEmpty);
     final Duration? age =
@@ -1428,6 +1462,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                       (data['seen'] as bool?) ?? false;
                                   final bool isEdited =
                                       (data['isEdited'] as bool?) ?? false;
+                                  final bool isDeleted =
+                                      (data['isDeleted'] as bool?) ?? false;
                                   final Map<String, dynamic>? reactions =
                                       data['reactions']
                                           as Map<String, dynamic>?;
@@ -1436,19 +1472,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
 
                                   return SwipeToReply(
                                     key: ValueKey('reply_${doc.id}'),
-                                    onReply: () {
-                                      setState(() {
-                                        _replyTarget = {
-                                          'messageId': doc.id,
-                                          'senderName': isMine
-                                              ? 'You'
-                                              : otherName,
-                                          'text': text,
-                                          'mediaUrl': mediaUrl,
-                                          'audioUrl': audioUrl,
-                                        };
-                                      });
-                                    },
+                                    onReply: isDeleted
+                                        ? () {}
+                                        : () {
+                                            setState(() {
+                                              _replyTarget = {
+                                                'messageId': doc.id,
+                                                'senderName': isMine
+                                                    ? 'You'
+                                                    : otherName,
+                                                'text': text,
+                                                'mediaUrl': mediaUrl,
+                                                'audioUrl': audioUrl,
+                                              };
+                                            });
+                                          },
                                     child: ChatBubble(
                                       key: ValueKey(doc.id),
                                       text: text,
@@ -1458,26 +1496,29 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                       isMine: isMine,
                                       isSeen: isSeen,
                                       isEdited: isEdited,
+                                      isDeleted: isDeleted,
                                       timestamp: ts?.toDate().toLocal(),
                                       showTail: showTail,
                                       reactions: reactions,
                                       replyTo: replyTo,
-                                      onReact: () {
-                                        if (myUid != null) {
-                                          ReactionBar.show(context, ref, (
-                                            emoji,
-                                          ) {
-                                            ref
-                                                .read(chatRepoProvider)
-                                                .toggleReaction(
-                                                  chatId: widget.chatId,
-                                                  messageId: doc.id,
-                                                  uid: myUid,
-                                                  emoji: emoji,
-                                                );
-                                          });
-                                        }
-                                      },
+                                      onReact: isDeleted
+                                          ? null
+                                          : () {
+                                              if (myUid != null) {
+                                                ReactionBar.show(context, ref, (
+                                                  emoji,
+                                                ) {
+                                                  ref
+                                                      .read(chatRepoProvider)
+                                                      .toggleReaction(
+                                                        chatId: widget.chatId,
+                                                        messageId: doc.id,
+                                                        uid: myUid,
+                                                        emoji: emoji,
+                                                      );
+                                                });
+                                              }
+                                            },
                                       onLongPress: () => _showMessageOptions(
                                         messageId: doc.id,
                                         text: text,
@@ -1487,11 +1528,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                         isMine: isMine,
                                         otherName: otherName,
                                         myUid: myUid,
+                                        isDeleted: isDeleted,
                                       ),
-                                      onDeleteMedia:
-                                          (mediaUrl != null || audioUrl != null)
-                                          ? () => _confirmDeleteMedia(doc.id)
-                                          : null,
+                                      onDeleteMedia: isDeleted
+                                          ? null
+                                          : ((mediaUrl != null || audioUrl != null)
+                                              ? () => _confirmDeleteMedia(doc.id)
+                                              : null),
                                     ),
                                   );
                                 },
@@ -1675,11 +1718,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                         ),
                         child: Row(
                           children: [
-                            Icon(
-                              Icons.edit_rounded,
-                              size: 18,
-                              color: AppPalette.of(context).primary,
-                            ),
+                            if (_isSavingEdit)
+                              SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: AppPalette.of(context).primary,
+                                ),
+                              )
+                            else
+                              Icon(
+                                Icons.edit_rounded,
+                                size: 18,
+                                color: AppPalette.of(context).primary,
+                              ),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Column(
@@ -1687,7 +1740,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(
-                                    'Editing message',
+                                    _isSavingEdit
+                                        ? 'Saving message edit...'
+                                        : 'Editing message',
                                     style: TextStyle(
                                       fontWeight: FontWeight.bold,
                                       fontSize: 12,
@@ -1696,7 +1751,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    'Allowed within 1 hour of sending',
+                                    _isSavingEdit
+                                        ? 'Verifying server timestamp...'
+                                        : 'Allowed within 1 hour of sending',
                                     style: TextStyle(
                                       fontSize: 11,
                                       color: AppPalette.of(context).subtitle,
@@ -1705,17 +1762,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                 ],
                               ),
                             ),
-                            TextButton(
-                              onPressed: _cancelEditing,
-                              child: Text(
-                                'Cancel',
-                                style: TextStyle(
-                                  color: AppPalette.of(context).error,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
+                            if (!_isSavingEdit)
+                              TextButton(
+                                onPressed: _cancelEditing,
+                                child: Text(
+                                  'Cancel',
+                                  style: TextStyle(
+                                    color: AppPalette.of(context).error,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
                           ],
                         ),
                       ),

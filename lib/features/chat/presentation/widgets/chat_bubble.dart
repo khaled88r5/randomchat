@@ -22,6 +22,7 @@ class ChatBubble extends ConsumerStatefulWidget {
   final VoidCallback? onReact;
   final VoidCallback? onLongPress;
   final bool isEdited;
+  final bool isDeleted;
   final Map<String, dynamic>? replyTo;
 
   const ChatBubble({
@@ -39,6 +40,7 @@ class ChatBubble extends ConsumerStatefulWidget {
     this.onReact,
     this.onLongPress,
     this.isEdited = false,
+    this.isDeleted = false,
     this.replyTo,
   });
 
@@ -123,6 +125,61 @@ class _ChatBubbleState extends ConsumerState<ChatBubble> {
   Widget build(BuildContext context) {
     final themeSettings = ref.watch(themeSettingsProvider);
     final AppPalette palette = AppPalette.of(context);
+
+    if (widget.isDeleted) {
+      return Align(
+        alignment: widget.isMine ? Alignment.centerRight : Alignment.centerLeft,
+        child: Container(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.75,
+          ),
+          margin: EdgeInsets.only(
+            top: 2,
+            bottom: 2,
+            left: widget.isMine ? 48 : 8,
+            right: widget.isMine ? 8 : 48,
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: palette.surfaceVariant.withValues(alpha: 0.5),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: palette.outline.withValues(alpha: 0.15),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.block_rounded,
+                size: 14,
+                color: palette.subtitle.withValues(alpha: 0.6),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                'This message was deleted',
+                style: TextStyle(
+                  color: palette.subtitle.withValues(alpha: 0.7),
+                  fontSize: 13,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+              if (widget.timestamp != null) ...[
+                const SizedBox(width: 8),
+                Text(
+                  _formatTime(),
+                  style: TextStyle(
+                    color: palette.subtitle.withValues(alpha: 0.5),
+                    fontSize: 10,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
     final Color sentBubbleColor = themeSettings.accentColor == null
         ? palette.sentBubble
         : Color.alphaBlend(
