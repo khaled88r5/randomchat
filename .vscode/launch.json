@@ -1,0 +1,31 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "randomchat",
+      "request": "launch",
+      "type": "dart",
+      "args": [
+        "--android-skip-build-dependency-validation"
+      ]
+    },
+    {
+      "name": "randomchat (profile mode)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "profile",
+      "args": [
+        "--android-skip-build-dependency-validation"
+      ]
+    },
+    {
+      "name": "randomchat (release mode)",
+      "request": "launch",
+      "type": "dart",
+      "flutterMode": "release",
+      "args": [
+        "--android-skip-build-dependency-validation"
+      ]
+    }
+  ]
+}

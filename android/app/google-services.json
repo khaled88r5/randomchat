@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "255482422650",
+    "project_id": "caht-app-1509e",
+    "storage_bucket": "caht-app-1509e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:255482422650:android:d02883baaf9f9a2088a2c3",
+        "android_client_info": {
+          "package_name": "com.example.chatapp"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyC6vYxZGKW1-4O3lDPba6JkgMly9QGUhgI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:255482422650:android:8086ed2a496171ce88a2c3",
+        "android_client_info": {
+          "package_name": "com.example.randomchat"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyC6vYxZGKW1-4O3lDPba6JkgMly9QGUhgI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
