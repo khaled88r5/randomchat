@@ -52,3 +52,15 @@ node_modules/
 firestore-debug.log
 .agents/
 .taste-skill/
+
+# Secrets and local config
+.env
+.env.*
+*.jks
+*.keystore
+key.properties
+/android/key.properties
+*.pem
+*.p12
+serviceAccount*.json
+/android/build/
