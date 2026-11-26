@@ -41,3 +41,7 @@ As a rough workload baseline, heartbeats alone produce about `online users / 60`
 ## Preview
 
 Screenshots and a short write-up: https://mostaql.com/portfolio/3945695-randomchat-%D8%AA%D8%B7%D8%A8%D9%8A%D9%82-%D8%AF%D8%B1%D8%AF%D8%B4%D8%A9-%D9%81%D9%88%D8%B1%D9%8A%D8%A9-%D8%A8%D9%80-flutter-%D9%88firebase
+<img src="docs/screenshots/sign-in.svg" alt="Sign in" width="200">
+<img src="docs/screenshots/discover.svg" alt="Discover" width="200">
+<img src="docs/screenshots/profile.svg" alt="Profile" width="200">
+<img src="docs/screenshots/chat.svg" alt="Chat" width="200">
