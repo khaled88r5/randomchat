@@ -37,3 +37,7 @@ Run `flutter analyze` and `flutter test` from the project root.
 The matching query currently considers at most 100 online-user documents per lookup. This is an application-level candidate scan limit, not a limit on simultaneous online users. A reliable maximum concurrent-user figure requires a load test against an isolated Firebase Emulator or a dedicated Firebase test project; local unit tests do not establish production capacity.
 
 As a rough workload baseline, heartbeats alone produce about `online users / 60` writes per second (1,000 online users is about 17 writes/second). Each text or voice message uses an idempotency transaction with one message-document read and, on first delivery, two document writes; retries under contention and stream fan-out add load. These figures are operation estimates, not a supported-user limit.
+
+## Preview
+
+Screenshots and a short write-up: https://mostaql.com/portfolio/3945695-randomchat-%D8%AA%D8%B7%D8%A8%D9%8A%D9%82-%D8%AF%D8%B1%D8%AF%D8%B4%D8%A9-%D9%81%D9%88%D8%B1%D9%8A%D8%A9-%D8%A8%D9%80-flutter-%D9%88firebase
